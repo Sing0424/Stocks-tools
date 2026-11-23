@@ -5,10 +5,10 @@ import sys
 import logging
 import time
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed
+# from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import numpy as np
-from tqdm import tqdm
+# from tqdm import tqdm
 import yfinance as yf
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,62 +33,74 @@ async def send_telegram_alert(message):
     except Exception as e:
         logging.warning(f"Failed to send Telegram alert: {e}")
 
-def get_stock_metadata(symbol, max_retries=3, sleep_time=5):
+def get_stock_metadata_batch(symbols):
     """
-    Fetches industry, sector, and quarterly EPS change for a single stock.
-    Isolates .info and quarterly_financials so EPS failures do not wipe out sector/industry.
+    使用 yf.Tickers 建立多檔 ticker，再逐檔取得產業、sector 和季報 EPS。
+    個別 ticker 的資料取得失敗時，不影響其他 ticker。
     """
-    industry = 'N/A'
-    sector = 'N/A'
-    eps_growth = 'N/A'
+    symbols = list(symbols)
+    if not symbols:
+        return []
 
-    for attempt in range(max_retries):
+    try:
+        ticker_collection = yf.Tickers(" ".join(symbols))
+        tickers = ticker_collection.tickers
+    except Exception as e:
+        logging.warning(f"Could not create yfinance ticker collection: {e}")
+        tickers = {}
+
+    records = []
+
+    for symbol in symbols:
+        record = {
+            "symbol": symbol,
+            "industry": "N/A",
+            "sector": "N/A",
+            "EPS_%": "N/A",
+        }
+
+        # yf.Tickers 的字典 key 通常與輸入 symbol 相同；額外嘗試大寫形式。
+        ticker = tickers.get(symbol) or tickers.get(symbol.upper())
+
+        if ticker is None:
+            logging.warning(f"Could not find yfinance ticker object for {symbol}.")
+            records.append(record)
+            continue
+
+        # 取得 sector / industry
         try:
-            ticker = yf.Ticker(symbol)
-            # 1. Fetch sector & industry
-            try:
-                info = ticker.info or {}
-                sector = str(info['sector'])
-                industry = str(info['industry'])
-
-            except Exception as e_info:
-                print(f"Could not fetch info for {symbol}: {e_info}")
-                sector = 'N/A'
-                industry = 'N/A'
-
-            # 2. Separately fetch quarterly EPS growth
-            try:
-                qf = ticker.quarterly_financials
-                if qf is not None and not qf.empty and 'Diluted EPS' in qf.index:
-                    eps_series = qf.loc['Diluted EPS'].dropna()
-                    if len(eps_series) >= 2:
-                        eps_curr = float(eps_series.iloc[0])
-                        eps_prev = float(eps_series.iloc[1])
-                        if eps_prev != 0:
-                            eps_growth = round(((eps_curr - eps_prev) / abs(eps_prev)) * 100, 2)
-            except Exception as e_eps:
-                logging.debug(f"EPS calculation error for {symbol}: {e_eps}")
-
-            return {
-                'symbol': symbol,
-                'industry': industry,
-                'sector': sector,
-                'EPS_%': eps_growth
-            }
+            info = ticker.info or {}
+            record["sector"] = info.get("sector", "N/A") or "N/A"
+            record["industry"] = info.get("industry", "N/A") or "N/A"
         except Exception as e:
-            if "Too Many Requests" in str(e) or "Rate limited" in str(e):
-                if attempt < max_retries - 1:
-                    time.sleep(sleep_time * (attempt + 1))
-                    continue
-            logging.debug(f"Could not fetch metadata for {symbol}: {e}")
-            break
+            logging.debug(f"Could not fetch info for {symbol}: {e}")
 
-    return {
-        'symbol': symbol,
-        'industry': industry,
-        'sector': sector,
-        'EPS_%': eps_growth
-    }
+        # 取得最近兩季 Diluted EPS，計算季對季變化百分比
+        try:
+            qf = ticker.quarterly_income_stmt
+
+            # 相容某些 yfinance 版本或資料格式
+            if qf is None or qf.empty or "Diluted EPS" not in qf.index:
+                qf = ticker.quarterly_financials
+
+            if qf is not None and not qf.empty and "Diluted EPS" in qf.index:
+                eps_series = qf.loc["Diluted EPS"].dropna()
+
+                if len(eps_series) >= 2:
+                    eps_current = float(eps_series.iloc[0])
+                    eps_previous = float(eps_series.iloc[1])
+
+                    if eps_previous != 0:
+                        record["EPS_%"] = round(
+                            ((eps_current - eps_previous) / abs(eps_previous)) * 100,
+                            2,
+                        )
+        except Exception as e:
+            logging.debug(f"EPS calculation error for {symbol}: {e}")
+
+        records.append(record)
+
+    return records
 
 def analyze_and_rank():
     """
@@ -159,7 +171,8 @@ def analyze_and_rank():
 
     high_52w = high_wide.iloc[-252:].max()
     low_52w = low_wide.iloc[-252:].min()
-    avg_dollar_vol_30d = (close_wide.iloc[-30:] * vol_wide.iloc[-30:]).mean()
+    avg_volume_20d = vol_wide.iloc[-20:].mean()
+    avg_dollar_volume_20d = (close_wide.iloc[-20:] * vol_wide.iloc[-20:]).mean()
 
     # Criteria evaluation
     cond_price = p_now > Config.MIN_PRICE
@@ -170,7 +183,9 @@ def analyze_and_rank():
     cond_above_50 = p_now > sma50
     cond_above_low = p_now >= (low_52w * Config.MIN_52W_LOW_INCREASE_FACTOR)
     cond_near_high = p_now >= (high_52w * Config.MIN_52W_HIGH_DECREASE_FACTOR)
-    cond_volume = avg_dollar_vol_30d > Config.MIN_CLOSE_VOLUME_30D
+    cond_avg_volume = avg_volume_20d >= Config.MIN_AVG_VOLUME_20D
+    cond_avg_dollar_volume = (avg_dollar_volume_20d >= Config.MIN_AVG_DOLLAR_VOLUME_20D)
+
     cond_rs = rs_rank >= Config.MIN_RS_RANK
 
     passed_mask = (
@@ -183,9 +198,11 @@ def analyze_and_rank():
         cond_above_50 &
         cond_above_low &
         cond_near_high &
-        cond_volume &
+        cond_avg_volume &
+        cond_avg_dollar_volume &
         cond_rs
     )
+
 
     passed_symbols = close_wide.columns[passed_mask].tolist()
     logging.info(f"{len(passed_symbols)} stocks passed all technical criteria and RS Rank >= {Config.MIN_RS_RANK}.")
@@ -196,34 +213,28 @@ def analyze_and_rank():
 
     # Step 5: Build candidates DataFrame
     candidates_df = pd.DataFrame({
-        'symbol': passed_symbols,
-        'price': p_now[passed_symbols].round(2).values,
-        'rs_rank': rs_rank[passed_symbols].round(2).values,
-        'rs_score': rs_score[passed_symbols].round(2).values,
-        'high_52w': high_52w[passed_symbols].round(2).values,
-        'low_52w': low_52w[passed_symbols].round(2).values,
-        'avg_close_volume_30d': avg_dollar_vol_30d[passed_symbols].round(0).values
-    }).sort_values('rs_rank', ascending=False)
+            "symbol": passed_symbols,
+            "price": p_now[passed_symbols].round(2).values,
+            "rs_rank": rs_rank[passed_symbols].round(2).values,
+            "rs_score": rs_score[passed_symbols].round(2).values,
+            "high_52w": high_52w[passed_symbols].round(2).values,
+            "low_52w": low_52w[passed_symbols].round(2).values,
+            "avg_volume_20d": avg_volume_20d[passed_symbols].round(0).values,
+            "avg_dollar_volume_20d": (
+                avg_dollar_volume_20d[passed_symbols].round(0).values
+    ),}).sort_values("rs_rank", ascending=False)
 
     # Step 6: Fetch metadata concurrently with ThreadPoolExecutor
-    logging.info(f"Fetching metadata for {len(candidates_df)} qualifying stocks concurrently...")
-    metadata_records = []
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        future_to_sym = {executor.submit(get_stock_metadata, sym): sym for sym in candidates_df['symbol']}
-        for future in tqdm(as_completed(future_to_sym), total=len(future_to_sym), desc="Metadata"):
-            metadata_records.append(future.result())
+    logging.info(f"Fetching metadata for {len(candidates_df)} qualifying stocks...")
+    metadata_records = get_stock_metadata_batch(candidates_df["symbol"].tolist())
 
     metadata_df = pd.DataFrame(metadata_records)
-    final_df = pd.merge(candidates_df, metadata_df, on='symbol')
-
-    # Filter out Biotechnology industry
-    # before_bio = len(final_df)
-    # final_df = final_df[final_df['industry'] != 'Biotechnology'].copy()
-    # logging.info(f"Filtered out {before_bio - len(final_df)} Biotechnology stocks. {len(final_df)} stocks remaining.")
+    final_df = pd.merge(candidates_df, metadata_df, on="symbol", how="left")
 
     cols_order = [
-        'symbol', 'industry', 'sector', 'price', 'rs_rank', 'rs_score',
-        'high_52w', 'low_52w', 'avg_close_volume_30d', 'EPS_%'
+        "symbol", "industry", "sector", "price", "rs_rank", "rs_score",
+        "high_52w", "low_52w",
+        "avg_volume_20d", "avg_dollar_volume_20d", "EPS_%"
     ]
     final_df = final_df[[c for c in cols_order if c in final_df.columns]].sort_values('rs_rank', ascending=False)
 
@@ -238,7 +249,8 @@ def analyze_and_rank():
         {"Metric": "Screened Stocks Count", "Value": len(final_df)},
         {"Metric": "Minimum RS Rank Threshold", "Value": Config.MIN_RS_RANK},
         {"Metric": "Minimum Price ($)", "Value": Config.MIN_PRICE},
-        {"Metric": "Minimum 30D Dollar Volume ($)", "Value": f"${Config.MIN_CLOSE_VOLUME_30D:,.0f}"},
+        {"Metric": "Minimum 20D Average Volume (shares)", "Value": f"{Config.MIN_AVG_VOLUME_20D:,.0f}"},
+        {"Metric": "Minimum 20D Average Dollar Volume ($)", "Value": f"${Config.MIN_AVG_DOLLAR_VOLUME_20D:,.0f}"},
         {"Metric": "Finviz Screener URL", "Value": finviz_url}
     ])
 
