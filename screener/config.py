@@ -43,7 +43,9 @@ class Config:
     
     # CPU Threads config
     WORKERS = 2
-    BATCH_SIZE = 24
+    BATCH_SIZE = 12
+    BATCH_BUFFER = 3.0
+    MAX_DOWNLOAD_ATTEMPTS = 5
     
     # Data download
     # Valid periods: 1d,5d,1mo,3mo,6mo,1y,2y,5y,10y,ytd,max
