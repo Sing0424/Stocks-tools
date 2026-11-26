@@ -6,7 +6,6 @@ import time
 import random
 import logging
 import threading
-import traceback
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,13 +22,37 @@ if CURRENT_DIR not in sys.path:
 
 from config import Config
 
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
+
+class SkipMissingPriceLogs(logging.Filter):
+    """避免 yfinance 將缺少價格資料的錯誤顯示在 terminal。"""
+
+    def filter(self, record):
+        message = record.getMessage()
+
+        # yf.download() 會先輸出「N Failed downloads:」摘要，
+        # 再輸出各股票的錯誤。摘要無法區分錯誤種類，因此一併隱藏；
+        # 其他種類的詳細錯誤仍會顯示。
+        if "Failed download" in message:
+            return False
+
+        if "YFPricesMissingError" in message:
+            return False
+
+        return True
+
+
+logging.getLogger("yfinance").addFilter(SkipMissingPriceLogs())
+
+
 _download_start_lock = threading.Lock()
 _last_download_start = 0.0
+
 
 PRICE_DATA_SCHEMA = pa.schema([
     ("Symbol", pa.string()),
@@ -40,57 +63,6 @@ PRICE_DATA_SCHEMA = pa.schema([
     ("Close", pa.float64()),
     ("Volume", pa.float64()),
 ])
-
-
-class YFPricesMissingFilter(logging.Filter):
-    """只隱藏 yfinance 的「可能已下市／找不到價格資料」訊息。"""
-
-    def filter(self, record):
-        message = record.getMessage()
-
-        if record.exc_info:
-            message += "".join(traceback.format_exception(*record.exc_info))
-
-        message_lower = message.lower()
-
-        is_missing_price_message = (
-            "possibly delisted" in message_lower
-            or "no price data found" in message_lower
-            or "no data found" in message_lower
-            or "symbol may be delisted" in message_lower
-        )
-
-        return not is_missing_price_message
-
-
-def install_yfinance_log_filter():
-    """
-    安裝 yfinance 價格資料缺失訊息的 logging filter。
-    在啟動下載執行緒前呼叫一次。
-    """
-    log_filter = YFPricesMissingFilter()
-
-    # 加到 yfinance logger 及其現有子 logger
-    logger_items = list(logging.root.manager.loggerDict.items())
-
-    for name, logger_obj in logger_items:
-        if (
-            name == "yfinance"
-            or name.startswith("yfinance.")
-        ):
-            if isinstance(logger_obj, logging.Logger):
-                logger_obj.addFilter(log_filter)
-
-                for handler in logger_obj.handlers:
-                    handler.addFilter(log_filter)
-
-    # 加到 root handlers，過濾往上傳遞的 yfinance 訊息
-    for handler in logging.root.handlers:
-        handler.addFilter(log_filter)
-
-    # root 尚未設定一般 handler 時使用的 fallback handler
-    if logging.lastResort is not None:
-        logging.lastResort.addFilter(log_filter)
 
 
 def wait_for_download_slot():
@@ -109,26 +81,13 @@ def wait_for_download_slot():
         _last_download_start = time.monotonic()
 
 
-def is_rate_limit_error(error_message):
-    """判斷錯誤訊息是否與 Yahoo Finance 限流有關。"""
-    message = error_message.lower()
-
-    return (
-        "yfratelimiterror" in message
-        or "too many requests" in message
-        or "rate limited" in message
-        or "rate limit" in message
-    )
-
-
 def download_multiple_stocks(symbols):
     """
     下載一個 batch 的股票資料。
 
-    限流例外或空結果會重試；一般例外則記錄後返回空結果。
+    沒有價格資料的股票會跳過；一般下載例外則記錄後返回空結果。
     """
     data = None
-    last_error_message = ""
 
     for attempt in range(Config.MAX_DOWNLOAD_ATTEMPTS):
         wait_for_download_slot()
@@ -141,50 +100,27 @@ def download_multiple_stocks(symbols):
                 period=Config.PRICE_DATA_PERIOD,
                 group_by="ticker",
                 progress=False,
-                threads=False
+                threads=False,
+                auto_adjust=True,
             )
 
             if data is not None and not data.empty:
                 break
 
-            # yfinance 有時會將限流狀況記錄成 logging，
-            # 而不是直接拋出例外，這時可能回傳空 DataFrame。
-            last_error_message = "yf.download returned empty data"
+            # yfinance 通常會自行處理 YFPricesMissingError，
+            # 並對沒有價格資料的股票回傳空資料。
+            # 如果整個 batch 都沒有資料，直接跳過。
+            return [None] * len(symbols)
 
         except Exception as e:
-            last_error_message = str(e)
-
-            if not is_rate_limit_error(last_error_message):
-                logging.warning(
-                    "Download failed for batch %s: %s",
-                    symbols,
-                    last_error_message,
-                )
-                return [None] * len(symbols)
-
-        # 還有重試機會時，使用指數退避加隨機延遲
-        if attempt < Config.MAX_DOWNLOAD_ATTEMPTS - 1:
-            delay = min(10 * (2 ** attempt), 120) + random.uniform(1, 8)
-
             logging.warning(
-                "Download attempt %d/%d failed for batch %s. "
-                "Retrying in %.1f seconds. Reason: %s",
-                attempt + 1,
-                Config.MAX_DOWNLOAD_ATTEMPTS,
+                "Download failed for batch %s: %s",
                 symbols,
-                delay,
-                last_error_message,
+                e,
             )
-
-            time.sleep(delay)
+            return [None] * len(symbols)
 
     if data is None or data.empty:
-        logging.warning(
-            "No data returned for batch %s after %d attempts. Last reason: %s",
-            symbols,
-            Config.MAX_DOWNLOAD_ATTEMPTS,
-            last_error_message,
-        )
         return [None] * len(symbols)
 
     results = []
@@ -233,11 +169,16 @@ def download_multiple_stocks(symbols):
                 ]
 
                 symbol_data = symbol_data[
-                    [column for column in columns if column in symbol_data.columns]
+                    [
+                        column
+                        for column in columns
+                        if column in symbol_data.columns
+                    ]
                 ]
 
                 results.append(symbol_data)
             else:
+                # 該股票沒有價格資料，跳過。
                 results.append(None)
 
         except Exception as e:
@@ -295,9 +236,6 @@ def download_price_data():
     total_records_saved = 0
     parquet_writer = None
     is_first_csv_batch = True
-
-    # 在啟動執行緒前安裝 logging filter
-    install_yfinance_log_filter()
 
     try:
         max_workers = max(
@@ -406,7 +344,9 @@ def download_price_data():
                 total_records_saved += len(batch_df)
 
     except Exception:
-        logging.exception("An error occurred while downloading or saving data.")
+        logging.exception(
+            "An error occurred while downloading or saving data."
+        )
         return False
 
     finally:

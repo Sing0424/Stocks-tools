@@ -42,8 +42,8 @@ class Config:
     TOKEN = os.path.join(GoogleAPI_folder, 'token.json')
     
     # CPU Threads config
-    WORKERS = 2
-    BATCH_SIZE = 12
+    WORKERS = 4
+    BATCH_SIZE = 24
     BATCH_BUFFER = 3.0
     MAX_DOWNLOAD_ATTEMPTS = 5
     
@@ -54,8 +54,8 @@ class Config:
     # Screening criteria
     MIN_RS_RANK = 89
     MIN_PRICE = 12
-    MIN_AVG_VOLUME_20D = 250_000
-    MIN_AVG_DOLLAR_VOLUME_20D = 8_000_000
+    MIN_AVG_VOLUME_20D = 250000
+    MIN_AVG_DOLLAR_VOLUME_20D = 8000000
     MIN_52W_LOW_INCREASE_FACTOR = 1.25
     MIN_52W_HIGH_DECREASE_FACTOR = 0.75
     # The stock's 200-day moving average should be trending up for at least 1 month

@@ -27,7 +27,7 @@ def filter_symbols():
             df = df[df['status'] == 'Active']
         df = df[df['assetType'] != 'ETF']
         df = df[~df['name'].str.contains('Warrants|Units|ETF|Right|Rights|Senior Notes|Debenture', case=False, na=False)]
-        df = df[~df['symbol'].str.contains(r'[\.\+\$\^\-=()]', na=False, regex=True)] # Exclude symbols with special characters
+        df = df[~df['symbol'].str.contains(r"[\.\+\$\^\-=()/]", na=False, regex=True)] # Exclude symbols with special characters
         df[['symbol']].to_csv(Config.FILTERED_SYMBOLS_FILE, index=False)
         print(f"Filtered {initial - len(df)} ETFs, non-standard symbols, Warrants, Units, and Notes.")
         print(f"{len(df)} symbols remain.")
