@@ -3,12 +3,14 @@
 import os
 import sys
 import logging
-import asyncio
-
+from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import numpy as np
 import yfinance as yf
-
+import multiprocessing as mp
+from neonize.client import NewClient
+from neonize.events import ConnectedEv
+from neonize.utils import build_jid
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
@@ -16,45 +18,81 @@ if CURRENT_DIR not in sys.path:
 
 from config import Config
 
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
+def _fetch_single_stock_metadata(symbol, ticker):
+    """Fetch sector, industry, QoQ EPS%, and YoY EPS% for a single ticker."""
+    record = {
+        "symbol": symbol,
+        "industry": "N/A",
+        "sector": "N/A",
+        "EPS_%": "N/A",
+        "EPS_YoY_%": "N/A",
+    }
 
-async def send_telegram_alert(message):
-    """若已設定 Telegram，傳送通知；發生錯誤時記錄警告。"""
-    if not Config.ENABLE_TELEGRAM:
-        logging.info(
-            "Telegram alerts disabled "
-            "(TG_BOT_TOKEN or TG_CHAT_ID not configured)."
-        )
-        return
+    if ticker is None:
+        logging.debug("Could not find yfinance ticker object for %s.", symbol)
+        return record
 
     try:
-        import telegram
-
-        bot = telegram.Bot(Config.TG_BOT_TOKEN)
-
-        async with bot:
-            await bot.send_message(
-                text=message,
-                chat_id=Config.TG_CHAT_ID,
-            )
-
-        logging.info("Telegram alert sent successfully.")
-
+        info = ticker.info or {}
+        record["sector"] = info.get("sector") or "N/A"
+        record["industry"] = info.get("industry") or "N/A"
     except Exception as e:
-        logging.warning("Failed to send Telegram alert: %s", e)
+        logging.debug("Could not fetch sector/industry for %s: %s", symbol, e)
+
+    try:
+        income_stmt = ticker.quarterly_income_stmt
+        if (
+            income_stmt is None
+            or income_stmt.empty
+            or "Diluted EPS" not in income_stmt.index
+        ):
+            income_stmt = ticker.quarterly_financials
+
+        if (
+            income_stmt is not None
+            and not income_stmt.empty
+            and "Diluted EPS" in income_stmt.index
+        ):
+            eps_series = income_stmt.loc["Diluted EPS"].dropna()
+            try:
+                eps_series = eps_series.sort_index(ascending=False)
+            except Exception:
+                pass
+
+            if len(eps_series) >= 2:
+                eps_current = float(eps_series.iloc[0])
+                eps_previous = float(eps_series.iloc[1])
+                if eps_previous != 0:
+                    record["EPS_%"] = round(
+                        ((eps_current - eps_previous) / abs(eps_previous)) * 100,
+                        2,
+                    )
+
+            if len(eps_series) >= 5:
+                eps_current = float(eps_series.iloc[0])
+                eps_year_ago = float(eps_series.iloc[4])
+                if eps_year_ago != 0:
+                    record["EPS_YoY_%"] = round(
+                        ((eps_current - eps_year_ago) / abs(eps_year_ago)) * 100,
+                        2,
+                    )
+    except Exception as e:
+        logging.debug("EPS calculation error for %s: %s", symbol, e)
+
+    return record
 
 
 def get_stock_metadata_batch(symbols):
     """
-    一次接收多個股票代號，取得每檔股票的：
+    一次接收多個股票代號，平行取得每檔股票的：
     - Sector
     - Industry
-    - 最近兩季 Diluted EPS 的季對季變化百分比
+    - 最近兩季 Diluted EPS 的季對季變化百分比 (EPS_%) 與年對年變化百分比 (EPS_YoY_%)
 
     個別股票資料取得失敗時，仍會回傳該股票的預設資料，
     不影響其他股票。
@@ -74,169 +112,69 @@ def get_stock_metadata_batch(symbols):
         )
         tickers = {}
 
-    records = []
-
-    for symbol in symbols:
-        record = {
-            "symbol": symbol,
-            "industry": "N/A",
-            "sector": "N/A",
-            "EPS_%": "N/A",
-        }
-
-        # yf.Tickers 的字典 key 通常與輸入 symbol 相同；
-        # 額外嘗試大寫形式，以相容不同輸入格式。
-        ticker = tickers.get(symbol) or tickers.get(symbol.upper())
-
-        if ticker is None:
-            logging.debug(
-                "Could not find yfinance ticker object for %s.",
-                symbol,
+    max_workers = max(1, min(Config.WORKERS, len(symbols)))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        records = list(
+            executor.map(
+                lambda sym: _fetch_single_stock_metadata(
+                    sym, tickers.get(sym) or tickers.get(sym.upper())
+                ),
+                symbols,
             )
-            records.append(record)
-            continue
-
-        # 取得 sector 與 industry
-        try:
-            info = ticker.info or {}
-
-            record["sector"] = info.get("sector") or "N/A"
-            record["industry"] = info.get("industry") or "N/A"
-
-        except Exception as e:
-            logging.debug(
-                "Could not fetch sector/industry for %s: %s",
-                symbol,
-                e,
-            )
-
-        # 取得最近兩季 Diluted EPS，計算季對季變化百分比
-        try:
-            income_stmt = ticker.quarterly_income_stmt
-
-            # 相容部分 yfinance 版本或資料格式
-            if (
-                income_stmt is None
-                or income_stmt.empty
-                or "Diluted EPS" not in income_stmt.index
-            ):
-                income_stmt = ticker.quarterly_financials
-
-            if (
-                income_stmt is not None
-                and not income_stmt.empty
-                and "Diluted EPS" in income_stmt.index
-            ):
-                eps_series = income_stmt.loc["Diluted EPS"].dropna()
-
-                # 財報欄位通常是日期；由新到舊排序，確保取到最近兩季。
-                try:
-                    eps_series = eps_series.sort_index(ascending=False)
-                except Exception:
-                    # 若索引無法排序，保留 yfinance 回傳的原始順序。
-                    pass
-
-                if len(eps_series) >= 2:
-                    eps_current = float(eps_series.iloc[0])
-                    eps_previous = float(eps_series.iloc[1])
-
-                    if eps_previous != 0:
-                        record["EPS_%"] = round(
-                            (
-                                (eps_current - eps_previous)
-                                / abs(eps_previous)
-                            ) * 100,
-                            2,
-                        )
-
-        except Exception as e:
-            logging.debug(
-                "EPS calculation error for %s: %s",
-                symbol,
-                e,
-            )
-
-        records.append(record)
+        )
 
     return records
 
+def send_whatsapp_message(phone, message, done, sent):
+    client = NewClient(Config.WTSAPP_DB)
 
-def analyze_and_rank():
+    # Register the handler BEFORE connecting.
+    @client.event(ConnectedEv)
+    def on_connected(client: NewClient, event: ConnectedEv):
+        try:
+            client.send_message(build_jid(phone), message)
+            sent.set()
+            logging.info("WhatsApp message sent.")
+        except Exception:
+            logging.exception("Failed to send WhatsApp message")
+        finally:
+            done.set()
+
+    try:
+        client.connect()
+        # Some versions return from connect(); others keep it running.
+        done.wait(timeout=90)
+    except Exception:
+        logging.exception("WhatsApp connection failed")
+        done.set()
+    finally:
+        try:
+            client.disconnect()
+        except Exception:
+            logging.exception("WhatsApp disconnect failed")
+
+
+def screen_universe(close_wide, high_wide, low_wide, vol_wide):
     """
-    執行技術分析、全市場 RS 排名、取得股票 metadata，
-    並輸出 Excel 報告。
+    計算 IBD CAN SLIM RS 分數與排名，並套用 Minervini 趨勢模板與流動性篩選。
+    回傳 (candidates_df, total_universe_count)。若資料天數不足 252 天則回傳 (None, total_universe_count)。
     """
-    logging.info(
-        "Stage 4: Starting technical analysis and market-wide RS ranking..."
-    )
-
-    # Step 1: 載入合併後的價格資料（優先 Parquet，否則 CSV）
-    data_file = None
-
-    if (
-        Config.USE_PARQUET
-        and os.path.exists(Config.CONSOLIDATED_PRICE_DATA_PARQUET)
-    ):
-        data_file = Config.CONSOLIDATED_PRICE_DATA_PARQUET
-        logging.info("Loading price data from Parquet: %s", data_file)
-        df_all = pd.read_parquet(data_file)
-
-    elif os.path.exists(Config.CONSOLIDATED_PRICE_DATA_FILE):
-        data_file = Config.CONSOLIDATED_PRICE_DATA_FILE
-        logging.info("Loading price data from CSV: %s", data_file)
-        df_all = pd.read_csv(data_file)
-
-    else:
-        logging.error(
-            "Consolidated price data file not found. Run Stage 3 first."
-        )
-        return False
-
-    df_all["Date"] = pd.to_datetime(df_all["Date"]).dt.tz_localize(None)
-
-    # Step 2: 建立價格與成交量矩陣，供向量化計算使用
-    logging.info(
-        "Pivoting price and volume tables for vectorized evaluation..."
-    )
-
-    close_wide = (
-        df_all.pivot(index="Date", columns="Symbol", values="Close")
-        .sort_index()
-    )
-    high_wide = (
-        df_all.pivot(index="Date", columns="Symbol", values="High")
-        .sort_index()
-    )
-    low_wide = (
-        df_all.pivot(index="Date", columns="Symbol", values="Low")
-        .sort_index()
-    )
-    vol_wide = (
-        df_all.pivot(index="Date", columns="Symbol", values="Volume")
-        .sort_index()
-    )
+    # Drop sparse dates (e.g. partial holiday trading) where <50% of universe has data
+    min_valid = max(1, int(len(close_wide.columns) * 0.5))
+    valid_dates = close_wide.notna().sum(axis=1) >= min_valid
+    close_wide = close_wide.loc[valid_dates]
+    high_wide = high_wide.reindex(close_wide.index)
+    low_wide = low_wide.reindex(close_wide.index)
+    vol_wide = vol_wide.reindex(close_wide.index)
 
     total_universe_count = len(close_wide.columns)
 
-    logging.info(
-        "Loaded %d stocks in market universe across %d dates.",
-        total_universe_count,
-        len(close_wide),
-    )
-
     if len(close_wide) < 252:
         logging.error(
-            "Insufficient historical data: %d dates found, "
-            "minimum 252 required.",
+            "Insufficient historical data: %d dates found, minimum 252 required.",
             len(close_wide),
         )
-        return False
-
-    # Step 3: 計算 IBD CAN SLIM 相對強度（RS）
-    logging.info(
-        "Calculating True IBD CAN SLIM RS scores and percentiles "
-        "across all stocks..."
-    )
+        return None, total_universe_count
 
     p_now = close_wide.iloc[-1]
     p_3m = close_wide.iloc[-63]
@@ -253,96 +191,45 @@ def analyze_and_rank():
     )
 
     rs_score = pd.Series(np.nan, index=close_wide.columns)
-
     rs_score[valid_rs_mask] = (
-        (
-            (p_now[valid_rs_mask] / p_3m[valid_rs_mask]) - 1
-        ) * Config.RS_WEIGHT_3M
-        + (
-            (p_now[valid_rs_mask] / p_6m[valid_rs_mask]) - 1
-        ) * Config.RS_WEIGHT_6M
-        + (
-            (p_now[valid_rs_mask] / p_9m[valid_rs_mask]) - 1
-        ) * Config.RS_WEIGHT_9M
-        + (
-            (p_now[valid_rs_mask] / p_12m[valid_rs_mask]) - 1
-        ) * Config.RS_WEIGHT_12M
+        ((p_now[valid_rs_mask] / p_3m[valid_rs_mask]) - 1) * Config.RS_WEIGHT_3M
+        + ((p_now[valid_rs_mask] / p_6m[valid_rs_mask]) - 1) * Config.RS_WEIGHT_6M
+        + ((p_now[valid_rs_mask] / p_9m[valid_rs_mask]) - 1) * Config.RS_WEIGHT_9M
+        + ((p_now[valid_rs_mask] / p_12m[valid_rs_mask]) - 1) * Config.RS_WEIGHT_12M
     ) * 100
 
-    # 對全市場股票計算百分位排名，範圍約為 1–100
     rs_rank = rs_score.rank(pct=True) * 100
-
-    # Step 4: 計算 Minervini 趨勢模板與流動性條件
-    logging.info(
-        "Applying Minervini Trend Template and liquidity criteria "
-        "vectorially..."
-    )
 
     sma50 = close_wide.rolling(50).mean().iloc[-1]
     sma150 = close_wide.rolling(150).mean().iloc[-1]
-    sma200 = close_wide.rolling(200).mean().iloc[-1]
-    sma200_trend = (
-        close_wide.rolling(200)
-        .mean()
-        .iloc[-Config.SMA200_TREND_DAYS]
-    )
+    rolling_sma200 = close_wide.rolling(200).mean()
+    sma200 = rolling_sma200.iloc[-1]
+    sma200_trend = rolling_sma200.iloc[-Config.SMA200_TREND_DAYS]
 
     high_52w = high_wide.iloc[-252:].max()
     low_52w = low_wide.iloc[-252:].min()
     avg_volume_20d = vol_wide.iloc[-20:].mean()
-    avg_dollar_volume_20d = (
-        close_wide.iloc[-20:] * vol_wide.iloc[-20:]
-    ).mean()
-
-    # 評估篩選條件
-    cond_price = p_now > Config.MIN_PRICE
-    cond_above_150_200 = (p_now > sma150) & (p_now > sma200)
-    cond_150_above_200 = sma150 > sma200
-    cond_200_trend = sma200 > sma200_trend
-    cond_50_above_both = (sma50 > sma150) & (sma50 > sma200)
-    cond_above_50 = p_now > sma50
-    cond_above_low = (
-        p_now >= low_52w * Config.MIN_52W_LOW_INCREASE_FACTOR
-    )
-    cond_near_high = (
-        p_now >= high_52w * Config.MIN_52W_HIGH_DECREASE_FACTOR
-    )
-    cond_avg_volume = avg_volume_20d >= Config.MIN_AVG_VOLUME_20D
-    cond_avg_dollar_volume = (
-        avg_dollar_volume_20d >= Config.MIN_AVG_DOLLAR_VOLUME_20D
-    )
-    cond_rs = rs_rank >= Config.MIN_RS_RANK
+    avg_dollar_volume_20d = (close_wide.iloc[-20:] * vol_wide.iloc[-20:]).mean()
 
     passed_mask = (
         valid_rs_mask
-        & cond_price
-        & cond_above_150_200
-        & cond_150_above_200
-        & cond_200_trend
-        & cond_50_above_both
-        & cond_above_50
-        & cond_above_low
-        & cond_near_high
-        & cond_avg_volume
-        & cond_avg_dollar_volume
-        & cond_rs
+        & (p_now > Config.MIN_PRICE)
+        & (p_now > sma150)
+        & (p_now > sma200)
+        & (sma150 > sma200)
+        & (sma200 > sma200_trend)
+        & (sma50 > sma150)
+        & (sma50 > sma200)
+        & (p_now > sma50)
+        & (p_now >= low_52w * Config.MIN_52W_LOW_INCREASE_FACTOR)
+        & (p_now >= high_52w * Config.MIN_52W_HIGH_DECREASE_FACTOR)
+        & (avg_volume_20d >= Config.MIN_AVG_VOLUME_20D)
+        & (avg_dollar_volume_20d >= Config.MIN_AVG_DOLLAR_VOLUME_20D)
+        & (rs_rank >= Config.MIN_RS_RANK)
     )
 
     passed_symbols = close_wide.columns[passed_mask].tolist()
 
-    logging.info(
-        "%d stocks passed all technical criteria and RS Rank >= %s.",
-        len(passed_symbols),
-        Config.MIN_RS_RANK,
-    )
-
-    if not passed_symbols:
-        logging.warning(
-            "No stocks passed the technical and RS screening criteria."
-        )
-        return False
-
-    # Step 5: 建立候選股票 DataFrame
     candidates_df = pd.DataFrame({
         "symbol": passed_symbols,
         "price": p_now[passed_symbols].round(2).values,
@@ -350,31 +237,104 @@ def analyze_and_rank():
         "rs_score": rs_score[passed_symbols].round(2).values,
         "high_52w": high_52w[passed_symbols].round(2).values,
         "low_52w": low_52w[passed_symbols].round(2).values,
-        "avg_volume_20d": (
-            avg_volume_20d[passed_symbols].round(0).values
-        ),
-        "avg_dollar_volume_20d": (
-            avg_dollar_volume_20d[passed_symbols].round(0).values
-        ),
+        "avg_volume_20d": avg_volume_20d[passed_symbols].round(0).values,
+        "avg_dollar_volume_20d": avg_dollar_volume_20d[passed_symbols].round(0).values,
     }).sort_values("rs_rank", ascending=False)
 
-    # Step 6: 批次建立 ticker 集合並取得 metadata
+    return candidates_df, total_universe_count
+
+
+def _deliver_whatsapp_report(symbols_list):
+    """Send Finviz screener URL(s) via WhatsApp without failing the pipeline."""
+    if not Config.PHONE_NUM:
+        logging.warning("PHONE_NUM is not configured; skipping WhatsApp notification.")
+        return False
+
+    chunk_size = 100
+    urls = [
+        "https://finviz.com/screener.ashx?v=211"
+        f"&t={','.join(symbols_list[i:i + chunk_size])}&o=tickersfilter&p=w"
+        for i in range(0, len(symbols_list), chunk_size)
+    ]
+    message = "\n\n".join(urls)
+
+    done = mp.Event()
+    sent = mp.Event()
+
+    whatsapp_process = mp.Process(
+        target=send_whatsapp_message,
+        args=(Config.PHONE_NUM, message, done, sent),
+    )
+    whatsapp_process.start()
+
+    completed = done.wait(timeout=90)
+    message_sent = sent.is_set()
+
+    whatsapp_process.join(timeout=5)
+    if whatsapp_process.is_alive():
+        logging.warning("WhatsApp process did not exit; stopping it.")
+        whatsapp_process.terminate()
+        whatsapp_process.join(timeout=5)
+    if whatsapp_process.is_alive():
+        whatsapp_process.kill()
+        whatsapp_process.join()
+
+    if not completed or not message_sent:
+        logging.warning("Report saved, but WhatsApp delivery failed or timed out.")
+        return False
+    return True
+
+
+def analyze_and_rank(send_whatsapp=True):
+    """
+    執行技術分析、全市場 RS 排名、取得股票 metadata，
+    並輸出 Excel 報告。
+    """
     logging.info(
-        "Fetching metadata for %d qualifying stocks...",
+        "Stage 4: Starting technical analysis and market-wide RS ranking..."
+    )
+
+    if (
+        Config.USE_PARQUET
+        and os.path.exists(Config.CONSOLIDATED_PRICE_DATA_PARQUET)
+    ):
+        data_file = Config.CONSOLIDATED_PRICE_DATA_PARQUET
+        logging.info("Loading price data from Parquet: %s", data_file)
+        df_all = pd.read_parquet(data_file)
+    elif os.path.exists(Config.CONSOLIDATED_PRICE_DATA_FILE):
+        data_file = Config.CONSOLIDATED_PRICE_DATA_FILE
+        logging.info("Loading price data from CSV: %s", data_file)
+        df_all = pd.read_csv(data_file)
+    else:
+        logging.error(
+            "Consolidated price data file not found. Run Stage 3 first."
+        )
+        return False
+
+    df_all["Date"] = pd.to_datetime(df_all["Date"]).dt.tz_localize(None)
+
+    logging.info("Pivoting price and volume tables for vectorized evaluation...")
+    close_wide = df_all.pivot(index="Date", columns="Symbol", values="Close").sort_index()
+    high_wide = df_all.pivot(index="Date", columns="Symbol", values="High").sort_index()
+    low_wide = df_all.pivot(index="Date", columns="Symbol", values="Low").sort_index()
+    vol_wide = df_all.pivot(index="Date", columns="Symbol", values="Volume").sort_index()
+
+    logging.info(
+        "Loaded %d stocks in market universe across %d dates.",
+        len(close_wide.columns),
+        len(close_wide),
+    )
+
+    candidates_df, total_universe_count = screen_universe(
+        close_wide, high_wide, low_wide, vol_wide
+    )
+    if candidates_df is None:
+        return False
+
+    logging.info(
+        "%d stocks passed all technical criteria and RS Rank >= %s.",
         len(candidates_df),
-    )
-
-    metadata_records = get_stock_metadata_batch(
-        candidates_df["symbol"].tolist()
-    )
-
-    metadata_df = pd.DataFrame(metadata_records)
-
-    final_df = pd.merge(
-        candidates_df,
-        metadata_df,
-        on="symbol",
-        how="left",
+        Config.MIN_RS_RANK,
     )
 
     cols_order = [
@@ -389,35 +349,43 @@ def analyze_and_rank():
         "avg_volume_20d",
         "avg_dollar_volume_20d",
         "EPS_%",
+        "EPS_YoY_%",
     ]
 
-    final_df = (
-        final_df[
-            [column for column in cols_order if column in final_df.columns]
-        ]
-        .sort_values("rs_rank", ascending=False)
-    )
+    if candidates_df.empty:
+        logging.warning("No stocks passed the technical and RS screening criteria.")
+        final_df = pd.DataFrame(columns=cols_order)
+        finviz_url = ""
+    else:
+        logging.info(
+            "Fetching metadata for %d qualifying stocks...",
+            len(candidates_df),
+        )
+        metadata_records = get_stock_metadata_batch(
+            candidates_df["symbol"].tolist()
+        )
+        metadata_df = pd.DataFrame(metadata_records)
+        final_df = pd.merge(candidates_df, metadata_df, on="symbol", how="left")
+        final_df = (
+            final_df[[c for c in cols_order if c in final_df.columns]]
+            .sort_values("rs_rank", ascending=False)
+        )
+        symbols_list = final_df["symbol"].tolist()
+        finviz_url = (
+            "https://finviz.com/screener.ashx?v=211"
+            f"&t={','.join(symbols_list[:100])}&o=tickersfilter&p=w"
+        )
 
-    # Step 7: 輸出 Excel 報告與摘要工作表
     logging.info(
         "Saving %d screened stocks to %s...",
         len(final_df),
         Config.EXCEL_REPORT_FILE,
     )
 
-    symbols_list = final_df["symbol"].tolist()
-
-    finviz_url = (
-        "https://finviz.com/screener.ashx?v=211"
-        f"&t={','.join(symbols_list)}&o=tickersfilter&p=w"
-    )
-
     summary_df = pd.DataFrame([
         {
             "Metric": "Execution Date",
-            "Value": str(
-                pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
-            ),
+            "Value": str(pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")),
         },
         {
             "Metric": "Market Universe Evaluated",
@@ -441,9 +409,7 @@ def analyze_and_rank():
         },
         {
             "Metric": "Minimum 20D Average Dollar Volume ($)",
-            "Value": (
-                f"${Config.MIN_AVG_DOLLAR_VOLUME_20D:,.0f}"
-            ),
+            "Value": f"${Config.MIN_AVG_DOLLAR_VOLUME_20D:,.0f}",
         },
         {
             "Metric": "Finviz Screener URL",
@@ -451,47 +417,19 @@ def analyze_and_rank():
         },
     ])
 
-    with pd.ExcelWriter(
-        Config.EXCEL_REPORT_FILE,
-        engine="openpyxl",
-    ) as writer:
-        final_df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Screening Results",
-        )
-        summary_df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Summary",
-        )
+    with pd.ExcelWriter(Config.EXCEL_REPORT_FILE, engine="openpyxl") as writer:
+        final_df.to_excel(writer, index=False, sheet_name="Screening Results")
+        summary_df.to_excel(writer, index=False, sheet_name="Summary")
 
-    # Step 8: 傳送 Telegram 通知
-    if Config.ENABLE_TELEGRAM:
-        top_symbols = ", ".join(
-            final_df["symbol"].head(10).tolist()
-        )
-
-        tg_message = (
-            f"📈 Stock Screener Report "
-            f"({pd.Timestamp.now().strftime('%Y-%m-%d')})\n"
-            f"Passed: {len(final_df)} stocks "
-            f"(RS Rank >= {Config.MIN_RS_RANK})\n"
-            f"Top 10: {top_symbols}\n\n"
-            f"Finviz: {finviz_url}"
-        )
-
-        asyncio.run(send_telegram_alert(tg_message))
+    if send_whatsapp and not final_df.empty:
+        _deliver_whatsapp_report(final_df["symbol"].tolist())
 
     logging.info(
         "[SUCCESS] Stage 4 complete: %d stocks saved to %s",
         len(final_df),
         Config.EXCEL_REPORT_FILE,
     )
-    logging.info("Finviz URL: %s", finviz_url)
-
     return True
-
 
 if __name__ == "__main__":
     analyze_and_rank()

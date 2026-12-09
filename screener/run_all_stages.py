@@ -1,4 +1,5 @@
 # run_all_stages.py
+import argparse
 import os
 import sys
 import time
@@ -46,17 +47,52 @@ def run_stage(name, func, delay=3):
         print(f"[ERROR] {name}: {e} (after {duration:.1f}s)")
         sys.exit(1)
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run stock screener pipeline stages.")
+    parser.add_argument(
+        "--stages",
+        nargs="+",
+        type=int,
+        choices=[1, 2, 3, 4, 5, 6],
+        default=[1, 2, 3, 4, 5, 6],
+        help="Stage numbers to run (default: 1 2 3 4 5 6).",
+    )
+    parser.add_argument(
+        "--skip-whatsapp",
+        action="store_true",
+        help="Skip sending WhatsApp notification in Stage 4.",
+    )
+    parser.add_argument(
+        "--no-refresh",
+        action="store_true",
+        help="Use cached symbols/filters/price data if already present.",
+    )
+    return parser.parse_args()
+
 if __name__ == "__main__":
+    args = parse_args()
+    if args.no_refresh:
+        Config.FORCE_REFRESH_SYMBOLS = False
+        Config.FORCE_REFRESH_FILTERS = False
+        Config.FORCE_REFRESH_PRICE_DATA = False
+
+    stages = {
+        1: ("Download Symbols", download_symbols),
+        2: ("Filter Symbols", filter_symbols),
+        3: ("Download Price Data", download_price_data),
+        4: ("Technical Analysis and RS Ranking", lambda: analyze_and_rank(send_whatsapp=not args.skip_whatsapp)),
+        5: ("Reporting Analysis (Market Breadth & Sector)", perform_reporting_analysis),
+        6: ("Upload Results", upload_results),
+    }
+
     init_paths()
     start_time = time.time()
     print(f"Pipeline start: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    run_stage("Download Symbols", download_symbols)
-    run_stage("Filter Symbols", filter_symbols)
-    run_stage("Download Price Data", download_price_data)
-    run_stage("Technical Analysis and RS Ranking", analyze_and_rank)
-    run_stage("Reporting Analysis (Market Breadth & Sector)", perform_reporting_analysis)
-    run_stage("Upload Results", upload_results)
-    
+    for stage_num in args.stages:
+        name, func = stages[stage_num]
+        delay = 0 if stage_num == args.stages[-1] else 3
+        run_stage(name, func, delay=delay)
+
     total_elapsed = time.time() - start_time
     mins, secs = divmod(int(total_elapsed), 60)
     print(f"\nPipeline completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (Total time: {mins}m {secs}s)")

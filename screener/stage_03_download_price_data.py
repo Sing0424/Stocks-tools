@@ -109,13 +109,30 @@ def download_multiple_stocks(symbols):
 
             # yfinance 通常會自行處理 YFPricesMissingError，
             # 並對沒有價格資料的股票回傳空資料。
-            # 如果整個 batch 都沒有資料，直接跳過。
+            # 若首次嘗試為空，重試一次以排除暫時性空回應，之後直接跳過。
+            if attempt == 0 and Config.MAX_DOWNLOAD_ATTEMPTS > 1:
+                time.sleep(1.0 + random.uniform(0.1, 0.5))
+                continue
+
             return [None] * len(symbols)
 
         except Exception as e:
+            if attempt < Config.MAX_DOWNLOAD_ATTEMPTS - 1:
+                backoff = min(30.0, (2 ** attempt) + random.uniform(0.2, 1.0))
+                logging.warning(
+                    "Download failed for batch (attempt %d/%d): %s. Retrying in %.1fs...",
+                    attempt + 1,
+                    Config.MAX_DOWNLOAD_ATTEMPTS,
+                    e,
+                    backoff,
+                )
+                time.sleep(backoff)
+                continue
+
             logging.warning(
-                "Download failed for batch %s: %s",
+                "Download failed for batch %s after %d attempts: %s",
                 symbols,
+                Config.MAX_DOWNLOAD_ATTEMPTS,
                 e,
             )
             return [None] * len(symbols)

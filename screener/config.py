@@ -7,20 +7,12 @@ load_dotenv()
 # Root directory of the project
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-
-def _parse_tg_chat_id():
-    raw_id = os.getenv('TG_CHAT_ID', '').strip()
-    return int(raw_id) if raw_id.lstrip('-').isdigit() else None
-
-
 class Config:
     BASE_DIR = BASE_DIR
 
     # API Keys and External Services
     ALPHA_VANTAGE_API_KEY = os.getenv('ALPHA_VANTAGE_API_KEY')
-    TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN')
-    TG_CHAT_ID = _parse_tg_chat_id()
-    ENABLE_TELEGRAM = bool(TG_BOT_TOKEN and TG_CHAT_ID)
+    PHONE_NUM = os.getenv('PHONE_NUM')
     
     # Google Drive configuration
     GDRIVE_FOLDER_ID = os.getenv('GDRIVE_FOLDER_ID', '1XJmBN164biI7oE3c_ZuQp7UHn7pa3tiG')
@@ -36,6 +28,7 @@ class Config:
     CONSOLIDATED_PRICE_DATA_FILE = os.path.join(data_folder, 'consolidated_price_data.csv')
     CONSOLIDATED_PRICE_DATA_PARQUET = os.path.join(data_folder, 'consolidated_price_data.parquet')
     EXCEL_REPORT_FILE = os.path.join(data_folder, 'final_report.xlsx')
+    WTSAPP_DB = os.path.join(data_folder, 'wtsapp.sqlite3')
 
     # Google drive credential paths
     CREDENTIAL = os.path.join(GoogleAPI_folder, 'credentials.json')
@@ -49,7 +42,7 @@ class Config:
     
     # Data download
     # Valid periods: 1d,5d,1mo,3mo,6mo,1y,2y,5y,10y,ytd,max
-    PRICE_DATA_PERIOD = "256d"
+    PRICE_DATA_PERIOD = "15mo"
     
     # Screening criteria
     MIN_RS_RANK = 89

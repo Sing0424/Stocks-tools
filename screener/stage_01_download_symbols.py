@@ -17,6 +17,9 @@ def download_symbols():
     if os.path.exists(Config.LISTING_STATUS_FILE) and not Config.FORCE_REFRESH_SYMBOLS:
         print("Symbols file exists. Set FORCE_REFRESH_SYMBOLS=True to re-download.")
         return True
+    if not Config.ALPHA_VANTAGE_API_KEY:
+        print("Error: ALPHA_VANTAGE_API_KEY is not set in environment or .env.")
+        return False
     try:
         url = f'https://www.alphavantage.co/query?function=LISTING_STATUS&apikey={Config.ALPHA_VANTAGE_API_KEY}'
         with requests.Session() as s:
